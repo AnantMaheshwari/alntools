@@ -209,7 +209,7 @@ Options are:
 
 ## reptools
 
-acts on repeat library `.1lib` files (and in future `.1rep` files), with subcommands.  `reptools` on its own lists the subcommands, and a subcommand with no arguments gives its usage.
+acts on repeat library `.1lib` files (and in future `.1rep` files), with subcommands.  `reptools` on its own lists the subcommands, and a subcommand with no arguments gives its usage. 1rep2gff3 constructs a gff3 suitable for repeat annotations using a .1rep file.
 
 ### reptools horlib
 

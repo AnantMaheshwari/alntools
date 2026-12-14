@@ -44,6 +44,7 @@ static char *repeatSchemaText = {
   "D R 0                        is reverse-complement with respect to library entry\n"
   "D L 3 3 INT 3 INT 3 INT      library match: index, start, end\n"
   "D D 1 3 INT                  TSD length: number of bases to right duplicating to left\n"
+  "D E 1 8 INT_LIST             excised intervals inside M: start,end pairs, e.g. tandem copies\n"
   ".\n"
   "P 3 seq                      SEQuence\n"
   "S 3 lib                      repeat LIBrary\n"
@@ -53,4 +54,5 @@ static char *repeatSchemaText = {
   "D Y 1 6 STRING               type of repeat, from some ontology\n"
   "D X 1 3 INT                  terminal repeat length, e.g. LTR of an LTR-RT\n"
   "D U 1 6 STRING               TSD (target site duplication) IUPAC pattern\n"
+  "D A 1 8 INT_LIST             ambiguity codes in S: position,ASCII code pairs\n"
 } ;

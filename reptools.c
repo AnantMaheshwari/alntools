@@ -2,9 +2,10 @@
  *  Author: Richard Durbin (rd109@cam.ac.uk)
  *  Copyright (C) Richard Durbin, Cambridge University, 2026
  *-------------------------------------------------------------------
- * Description: tools that act on repeat .1lib (and in future .1rep) files, as subcommands
+ * Description: tools that act on repeat .1lib and .1rep files, as subcommands
  *   horlib: mark the entries of a satellite library that are multimers (higher-order repeats) of
  *           other entries, so that satscan no longer scans with them
+ *   gff3:   write the annotation in a .1rep file as GFF3
  * Exported functions: none
  * HISTORY:
  * Last edited: Oct 27 18:04 2026 (claude)
@@ -321,10 +322,412 @@ static int horlib (int argc, char *argv[], char *argv0)
   return 0 ;
 }
 
+/************ gff3 ************/
+
+// GFF3 of a .1rep: see gff3Usage and the README for the layout
+
+typedef struct { char *name ; I64 len ; char *type ; I64 x ; } LibEntry ;
+
+typedef struct {
+  I64   seq, start, end ;
+  int   B ;                 // -1 if none
+  I64   li, la, lb ;        // L line: library index (0 if none), library span
+  bool  isRC ;
+  Array gaps ;              // E: I64 start,end pairs (0 if none)
+  I64   tLen, tLib ;        // T: unit length, library index (tLen 0 if none)
+  int   nParse ;            // P length (-1 if none)
+} Part ;
+
+typedef struct {
+  bool  isM ;               // opened by an m line
+  I64   nExpect ;           // m's count
+  I64   seq, start, end ;   // m's span
+  char *id ;                // i, or 0
+  I64   tsd ;               // D, 0 if none
+  Array parts ;             // of Part
+} Group ;
+
+static Array    aSeqName, aSeqLen ;   // char*, I64
+static Array    aLib ;                // LibEntry, 0-based (library index - 1)
+static char    *source = 0 ;
+static FILE    *out ;
+static I64      nAuto = 0 ;           // for identifiers of groups without i
+static I64      nFeat[8] ;            // counts for the summary: see featName
+static char    *featName[8] = { "repeat_region", "target_site_duplication", "LTR_retrotransposon",
+				"five_prime_LTR", "three_prime_LTR", "satellite_DNA", "other", 0 } ;
+
+/************ GFF3 output helpers ************/
+
+// write s with the GFF3 attribute-value escapes (column 9): ; = & , % and controls
+static void putEsc (const char *s)
+{
+  for ( ; *s ; ++s)
+    if (*s == ';' || *s == '=' || *s == '&' || *s == ',' || *s == '%' || (U8)*s < 0x20 || *s == 0x7f)
+      fprintf (out, "%%%02X", (U8)*s) ;
+    else
+      fputc (*s, out) ;
+}
+
+static int featIndex (const char *type)
+{ for (int k = 0 ; featName[k] ; ++k) if (!strcmp (featName[k], type)) return k ;
+  return 6 ;
+}
+
+// columns 1-8; start, end 0-based half-open; score < 0 for '.'
+static void putCols (I64 seq, const char *type, I64 start, I64 end, double score, char strand)
+{
+  putEsc (arr(aSeqName, seq, char*)) ;
+  fprintf (out, "\t") ; putEsc (source) ;
+  fprintf (out, "\t%s\t%lld\t%lld\t", type, (long long)start + 1, (long long)end) ;
+  if (score >= 0) fprintf (out, "%.1f", score) ; else fputc ('.', out) ;
+  fprintf (out, "\t%c\t.\t", strand) ;
+  ++nFeat[featIndex (type)] ;
+}
+
+static void putAttr (bool *first, const char *key, const char *value)
+{ fprintf (out, "%s%s=", *first ? "" : ";", key) ; putEsc (value) ; *first = false ; }
+
+static void putIdAttr (bool *first, const char *key, const char *prefix, const char *id, const char *suffix)
+{ fprintf (out, "%s%s=", *first ? "" : ";", key) ;
+  if (prefix) putEsc (prefix) ;
+  putEsc (id) ;
+  if (suffix) putEsc (suffix) ;
+  *first = false ;
+}
+
+// the library entry of a part: from L, else from T; 0 if none
+static LibEntry *partLib (Part *p)
+{
+  I64 i = p->li ? p->li : p->tLib ;
+  return (i >= 1 && i <= arrayMax(aLib)) ? arrp(aLib, i-1, LibEntry) : 0 ;
+}
+
+// the attributes shared by an annotated feature: Name, Classification, Target, ...
+static void putPartAttrs (bool *first, Part *p, I64 la, I64 lb, bool withExcised)
+{
+  LibEntry *e = partLib (p) ;
+  if (e) putAttr (first, "Name", e->name) ;
+  if (e && e->type) putAttr (first, "Classification", e->type) ;
+  if (p->B >= 0) { fprintf (out, "%sIdentity=%.3f", *first ? "" : ";", p->B / 1000.0) ; *first = false ; }
+  if (e && lb > la)
+    { fprintf (out, "%sTarget=", *first ? "" : ";") ; putEsc (e->name) ;
+      fprintf (out, " %lld %lld", (long long)la + 1, (long long)lb) ; *first = false ;
+    }
+  if (p->tLen > 0)
+    { fprintf (out, "%sunit_length=%lld", *first ? "" : ";", (long long)p->tLen) ; *first = false ;
+      if (p->nParse >= 0) fprintf (out, ";copies=%d", p->nParse + 1) ;
+    }
+  if (withExcised && p->gaps && arrayMax(p->gaps))
+    { fprintf (out, "%sexcised=", *first ? "" : ";") ;
+      for (int j = 0 ; j < arrayMax(p->gaps) ; j += 2)
+	fprintf (out, "%s%lld-%lld", j ? "," : "", (long long)arr(p->gaps, j, I64) + 1,
+		 (long long)arr(p->gaps, j+1, I64)) ;
+      *first = false ;
+    }
+}
+
+static const char *partType (Part *p)
+{
+  LibEntry *e = partLib (p) ;
+  if (p->tLen > 0 || (e && e->type && !strncmp (e->type, "Satellite", 9))) return "satellite_DNA" ;
+  if (e && e->type && !strncmp (e->type, "LTR", 3)) return "LTR_retrotransposon" ;
+  return "repeat_region" ;
+}
+
+static void putRound (bool *first, const char *id)
+{
+  int r, n ;
+  if (id && sscanf (id, "r%d_%n", &r, &n) == 1 && n > 0)
+    { fprintf (out, "%sdetection_round=%d", *first ? "" : ";", r) ; *first = false ; }
+}
+
+static double partScore (Part *p) { return p->B >= 0 ? p->B / 10.0 : -1 ; }
+
+// TSD length k usable on [start,end) of sequence seq: 0 if it would leave the sequence
+static I64 tsdFits (I64 k, I64 seq, I64 start, I64 end)
+{ return (k > 0 && start - k >= 0 && end + k <= arr(aSeqLen, seq, I64)) ? k : 0 ; }
+
+// the repeat_region [start-k, end+k) that holds an element and its TSDs
+static void putRegion (I64 seq, I64 start, I64 end, I64 k, char strand, const char *id)
+{
+  bool first = true ;
+  putCols (seq, "repeat_region", start - k, end + k, -1, strand) ;
+  putIdAttr (&first, "ID", "repeat_region_", id, 0) ;
+  fputc ('\n', out) ;
+}
+
+static void putTsd (I64 seq, I64 a, I64 b, char strand, const char *id)
+{
+  bool first = true ;
+  putCols (seq, "target_site_duplication", a, b, -1, strand) ;
+  putIdAttr (&first, "Parent", "repeat_region_", id, 0) ;
+  fputc ('\n', out) ;
+}
+
+/************ writing one group ************/
+
+static bool isElement (Group *g)
+{
+  if (!g->isM || arrayMax(g->parts) != 3) return false ;
+  Part *p = arrp(g->parts, 0, Part) ;
+  if (p[0].end != p[1].start || p[1].end != p[2].start) return false ;
+  if (p[0].start != g->start || p[2].end != g->end) return false ;
+  LibEntry *e = partLib (&p[0]) ;
+  return !e || !e->type || !strncmp (e->type, "LTR", 3) ;
+}
+
+static void writeElement (Group *g, const char *id)
+{
+  Part *p = arrp(g->parts, 0, Part) ;
+  char strand = p[0].isRC ? '-' : '+' ;
+  I64 s = g->start, e = g->end, k = tsdFits (g->tsd, g->seq, s, e) ;
+  bool first ;
+
+  // the element's library span is the union of its parts' spans
+  I64 la = 0, lb = 0 ;
+  for (int j = 0 ; j < 3 ; ++j)
+    if (p[j].lb > p[j].la)
+      { if (lb == 0 || p[j].la < la) la = p[j].la ; if (p[j].lb > lb) lb = p[j].lb ; }
+  // and its excised intervals are its parts'
+  Part all = p[1] ;
+  all.gaps = arrayCreate (16, I64) ;
+  for (int j = 0 ; j < 3 ; ++j)
+    if (p[j].gaps)
+      for (int i = 0 ; i < arrayMax(p[j].gaps) ; ++i)
+	array(all.gaps, arrayMax(all.gaps), I64) = arr(p[j].gaps, i, I64) ;
+
+  putRegion (g->seq, s, e, k, strand, id) ;
+  if (k) putTsd (g->seq, s - k, s, strand, id) ;
+
+  putCols (g->seq, "LTR_retrotransposon", s, e, partScore (&p[0]), strand) ;
+  first = true ;
+  putIdAttr (&first, "ID", 0, id, 0) ;
+  putIdAttr (&first, "Parent", "repeat_region_", id, 0) ;
+  putPartAttrs (&first, &all, la, lb, true) ;
+  putRound (&first, id) ;
+  if (g->tsd > 0) fprintf (out, ";tsd_length=%lld", (long long)g->tsd) ;
+  fputc ('\n', out) ;
+
+  for (int j = 0 ; j < 3 ; j += 2)   // the genome-left and -right LTRs
+    { bool is5 = (j == 0) != (strand == '-') ;
+      putCols (g->seq, is5 ? "five_prime_LTR" : "three_prime_LTR", p[j].start, p[j].end,
+	       -1, strand) ;
+      first = true ;
+      putIdAttr (&first, "ID", 0, id, is5 ? "_LTR5" : "_LTR3") ;
+      putIdAttr (&first, "Parent", 0, id, 0) ;
+      LibEntry *le = partLib (&p[j]) ;
+      if (le && p[j].lb > p[j].la)
+	{ fprintf (out, ";Target=") ; putEsc (le->name) ;
+	  fprintf (out, " %lld %lld", (long long)p[j].la + 1, (long long)p[j].lb) ;
+	}
+      if (p[j].gaps && arrayMax(p[j].gaps))
+	{ fprintf (out, ";excised=") ;
+	  for (int i = 0 ; i < arrayMax(p[j].gaps) ; i += 2)
+	    fprintf (out, "%s%lld-%lld", i ? "," : "", (long long)arr(p[j].gaps, i, I64) + 1,
+		     (long long)arr(p[j].gaps, i+1, I64)) ;
+	}
+      fputc ('\n', out) ;
+    }
+
+  if (k) putTsd (g->seq, e, e + k, strand, id) ;
+  arrayDestroy (all.gaps) ;
+}
+
+// one feature for part p, as a child of parent (or top level if parent == 0)
+static void writePart (Part *p, const char *id, const char *parentPrefix, const char *parent, I64 tsd)
+{
+  bool first = true ;
+  putCols (p->seq, partType (p), p->start, p->end, partScore (p), p->isRC ? '-' : '+') ;
+  putIdAttr (&first, "ID", 0, id, 0) ;
+  if (parent) putIdAttr (&first, "Parent", parentPrefix, parent, 0) ;
+  putPartAttrs (&first, p, p->la, p->lb, true) ;
+  putRound (&first, id) ;
+  if (tsd > 0) fprintf (out, ";tsd_length=%lld", (long long)tsd) ;
+  fputc ('\n', out) ;
+}
+
+static void writeGroup (Group *g)
+{
+  int n = arrayMax (g->parts) ;
+  if (!n) return ;
+  char autoId[64], *id = g->id ;
+  if (!id) { snprintf (autoId, sizeof(autoId), "rep_%lld", (long long)++nAuto) ; id = autoId ; }
+
+  if (isElement (g)) { writeElement (g, id) ; return ; }
+
+  if (n == 1)                         // single: wrapped with its TSDs if it has a D
+    { Part *p = arrp(g->parts, 0, Part) ;
+      I64 k = tsdFits (g->tsd, p->seq, p->start, p->end) ;
+      char strand = p->isRC ? '-' : '+' ;
+      if (k)
+	{ putRegion (p->seq, p->start, p->end, k, strand, id) ;
+	  putTsd (p->seq, p->start - k, p->start, strand, id) ;
+	  writePart (p, id, "repeat_region_", id, g->tsd) ;
+	  putTsd (p->seq, p->end, p->end + k, strand, id) ;
+	}
+      else writePart (p, id, 0, 0, g->tsd) ;
+      return ;
+    }
+
+  // cluster: a repeat_region over its members, then each member
+  I64 s = arrp(g->parts, 0, Part)->start, e = arrp(g->parts, 0, Part)->end ;
+  for (int j = 1 ; j < n ; ++j)
+    { Part *p = arrp(g->parts, j, Part) ;
+      if (p->start < s) s = p->start ;
+      if (p->end > e) e = p->end ;
+    }
+  if (g->isM) { if (g->start < s) s = g->start ; if (g->end > e) e = g->end ; }
+  bool first = true ;
+  putCols (arrp(g->parts, 0, Part)->seq, "repeat_region", s, e, -1, '.') ;
+  putIdAttr (&first, "ID", 0, id, 0) ;
+  fprintf (out, ";members=%d", n) ;
+  fputc ('\n', out) ;
+  for (int j = 0 ; j < n ; ++j)
+    { char sub[32] ; snprintf (sub, sizeof(sub), ".%d", j + 1) ;
+      char *cid = new (strlen(id) + strlen(sub) + 1, char) ;
+      strcpy (cid, id) ; strcat (cid, sub) ;
+      writePart (arrp(g->parts, j, Part), cid, 0, id, 0) ;
+      newFree (cid, strlen(cid) + 1, char) ;
+    }
+}
+
+static void groupClear (Group *g)
+{
+  for (int j = 0 ; j < arrayMax(g->parts) ; ++j)
+    { Part *p = arrp(g->parts, j, Part) ; if (p->gaps) arrayDestroy (p->gaps) ; }
+  arrayMax (g->parts) = 0 ;
+  if (g->id) { newFree (g->id, strlen(g->id)+1, char) ; g->id = 0 ; }
+  g->isM = false ; g->nExpect = 0 ; g->tsd = 0 ; g->seq = g->start = g->end = 0 ;
+}
+
+static char *gff3Usage =
+  "Usage: reptools gff3 [-o <out.gff3>] [-source <name>] <in.1rep>\n"
+  "  Writes the annotation of a .1rep file (onerep.h) as GFF3 in its genome coordinates.\n"
+  "  An m group of three parts that tile it (LTR, internal, LTR), of an LTR library entry,\n"
+  "  is written as repeat_region > target_site_duplication x2 + LTR_retrotransposon >\n"
+  "  five_prime_LTR + three_prime_LTR; other matches as one feature each, under a\n"
+  "  repeat_region for each other m cluster.\n"
+  "  -o <file>       output file [stdout]\n"
+  "  -source <name>  GFF3 column 2 [the program in the first provenance line, else 1rep]\n" ;
+
+static int gff3 (int argc, char *argv[])
+{
+  char *outFile = 0 ;
+  while (argc && **argv == '-')
+    if (!strcmp (*argv, "-o") && argc > 1) { outFile = argv[1] ; argc -= 2 ; argv += 2 ; }
+    else if (!strcmp (*argv, "-source") && argc > 1) { source = argv[1] ; argc -= 2 ; argv += 2 ; }
+    else die ("unknown option %s\n%s", *argv, gff3Usage) ;
+  if (argc != 1) { fprintf (stderr, "%s", gff3Usage) ; return argc ? 1 : 0 ; }
+
+  OneSchema *schema = oneSchemaCreateFromText (repeatSchemaText) ;
+  OneFile *of = oneFileOpenRead (argv[0], schema, "rep", 1) ;
+  if (!of) die ("failed to open %s as a .1rep file", argv[0]) ;
+  I64 nProv = of->info['!'] ? of->info['!']->accum.count : 0 ;
+  if (!source) source = (nProv && of->provenance[0].program) ? of->provenance[0].program : "1rep" ;
+
+  out = outFile ? fopen (outFile, "w") : stdout ;
+  if (!out) die ("failed to open %s", outFile) ;
+
+  aSeqName = arrayCreate (64, char*) ;
+  aSeqLen  = arrayCreate (64, I64) ;
+  aLib     = arrayCreate (64, LibEntry) ;
+  Group g = { 0 } ;
+  g.parts = arrayCreate (8, Part) ;
+  Part *cur = 0 ;            // the part the current M started
+  bool headerDone = false ;
+  I64 nGroup = 0, nM = 0 ;
+
+  while (oneReadLine (of))
+    switch (of->lineType)
+      {
+      case 'S':     // a sequence of the genome skeleton
+	array(aSeqName, arrayMax(aSeqName), char*) = strDup (oneString(of)) ;
+	array(aSeqLen, arrayMax(aSeqLen), I64) = 0 ;
+	break ;
+      case 'C': case 'G':
+	if (arrayMax(aSeqLen)) arr(aSeqLen, arrayMax(aSeqLen)-1, I64) += oneInt(of,0) ;
+	break ;
+      case 'I':     // a library entry
+	{ LibEntry *e = arrayp(aLib, arrayMax(aLib), LibEntry) ;
+	  e->name = strDup (oneString(of)) ; e->len = oneInt(of,1) ;
+	}
+	break ;
+      case 'Y': if (arrayMax(aLib)) arrp(aLib, arrayMax(aLib)-1, LibEntry)->type = strDup (oneString(of)) ; break ;
+      case 'X': if (arrayMax(aLib)) arrp(aLib, arrayMax(aLib)-1, LibEntry)->x = oneInt(of,0) ; break ;
+      case 'm': case 'M':
+	if (!headerDone)    // the skeleton is complete before the first annotation
+	  { fprintf (out, "##gff-version 3\n") ;
+	    for (int i = 0 ; i < arrayMax(aSeqName) ; ++i)
+	      { fprintf (out, "##sequence-region ") ; putEsc (arr(aSeqName, i, char*)) ;
+		fprintf (out, " 1 %lld\n", (long long)arr(aSeqLen, i, I64)) ;
+	      }
+	    fprintf (out, "# converted from %s by reptools gff3\n", argv[0]) ;
+	    for (I64 i = 0 ; i < nProv ; ++i)
+	      fprintf (out, "# provenance: %s %s %s\n", of->provenance[i].program,
+		       of->provenance[i].version, of->provenance[i].date) ;
+	    for (I64 i = 0 ; i < oneReferenceCount(of) ; ++i)
+	      fprintf (out, "# reference %lld: %s\n", (long long)of->reference[i].count,
+		       of->reference[i].filename) ;
+	    headerDone = true ;
+	  }
+	if (of->lineType == 'm')
+	  { writeGroup (&g) ; groupClear (&g) ; ++nGroup ;
+	    g.isM = true ; g.nExpect = oneInt(of,0) ;
+	    g.seq = oneInt(of,1) ; g.start = oneInt(of,2) ; g.end = oneInt(of,3) ;
+	    cur = 0 ;
+	  }
+	else
+	  { I64 seq = oneInt(of,0) ;
+	    if (seq < 0 || seq >= arrayMax(aSeqName))
+	      die ("M line %lld: sequence index %lld out of range", (long long)of->line, (long long)seq) ;
+	    if (!g.isM || arrayMax(g.parts) >= g.nExpect)   // an M outside any m: a group of its own
+	      { writeGroup (&g) ; groupClear (&g) ; ++nGroup ; }
+	    cur = arrayp(g.parts, arrayMax(g.parts), Part) ;
+	    memset (cur, 0, sizeof(Part)) ;
+	    cur->seq = seq ; cur->start = oneInt(of,1) ; cur->end = oneInt(of,2) ;
+	    cur->B = -1 ; cur->nParse = -1 ;
+	    ++nM ;
+	  }
+	break ;
+      case 'i':
+	if (g.id) newFree (g.id, strlen(g.id)+1, char) ;
+	g.id = strDup (oneString(of)) ;
+	break ;
+      case 'D': g.tsd = oneInt(of,0) ; break ;   // on the m, or on a lone M
+      case 'B': if (cur) cur->B = oneInt(of,0) ; break ;
+      case 'L': if (cur) { cur->li = oneInt(of,0) ; cur->la = oneInt(of,1) ; cur->lb = oneInt(of,2) ; } break ;
+      case 'R': if (cur) cur->isRC = true ; break ;
+      case 'T': if (cur) { cur->tLen = oneInt(of,0) ; cur->tLib = oneInt(of,1) ; } break ;
+      case 'P': if (cur) cur->nParse = oneLen(of) ; break ;
+      case 'E':
+	if (cur)
+	  { I64 *x = oneIntList(of), n = oneLen(of) ;
+	    cur->gaps = arrayCreate (n, I64) ;
+	    for (I64 j = 0 ; j < n ; ++j) array(cur->gaps, j, I64) = x[j] ;
+	  }
+	break ;
+      default: break ;
+      }
+  writeGroup (&g) ;
+  if (!headerDone) fprintf (out, "##gff-version 3\n") ;
+
+  fprintf (stderr, "gff3: %lld groups, %lld M lines ->", (long long)nGroup, (long long)nM) ;
+  for (int k = 0 ; featName[k] ; ++k)
+    if (nFeat[k]) fprintf (stderr, " %lld %s", (long long)nFeat[k], featName[k]) ;
+  fprintf (stderr, "\n") ;
+
+  if (outFile) fclose (out) ;
+  groupClear (&g) ; arrayDestroy (g.parts) ;
+  oneFileClose (of) ;
+  oneSchemaDestroy (schema) ;
+  return 0 ;
+}
+
 /************ main ************/
 
 static struct { char *name ; char *summary ; } subcommand[] = {
   { "horlib", "mark the multimer (HOR) entries of a satellite .1lib library" },
+  { "gff3",   "write the annotation in a .1rep file as GFF3" },
 } ;
 #define N_SUBCOMMAND (int)(sizeof(subcommand)/sizeof(subcommand[0]))
 
@@ -337,7 +740,7 @@ int main (int argc, char *argv[])
 
   if (!argc)
     { fprintf (stderr, "Usage: reptools <command> [options] <arguments>\n"
-	       "  Tools for repeat .1lib library files. Give a command with no arguments for its usage.\n"
+	       "  Tools for repeat .1lib library and .1rep annotation files. Give a command with no arguments for its usage.\n"
 	       "  Commands:\n") ;
       for (int k = 0 ; k < N_SUBCOMMAND ; ++k) fprintf (stderr, "    %-10s %s\n", subcommand[k].name, subcommand[k].summary) ;
       exit (0) ;
@@ -345,6 +748,7 @@ int main (int argc, char *argv[])
 
   int result ;
   if (!strcmp (*argv, "horlib")) result = horlib (argc-1, argv+1, argv0) ;
+  else if (!strcmp (*argv, "gff3")) result = gff3 (argc-1, argv+1) ;
   else die ("unknown command %s: give no arguments to list the commands", *argv) ;
 
   fprintf (stderr, "total: ") ; timeTotal (stderr) ;
